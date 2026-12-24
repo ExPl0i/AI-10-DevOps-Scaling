@@ -1,0 +1,35 @@
+# Grafana узнает о хранилищах из этого файла: руками ничего добавлять не нужно
+apiVersion: 1
+datasources:
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    isDefault: true
+    jsonData:
+      maxLines: 1000
+      derivedFields:                             # у записи журнала появляется кнопка «Трасса»
+        - name: Трасса
+          matcherRegex: '"trace_id": "(\w+)"'
+          datasourceUid: jaeger
+          url: $${__value.raw}
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    jsonData:
+      timeInterval: 5s
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    jsonData:
+      tracesToLogsV2:                            # и обратно: у участка трассы – кнопка «записи журнала»
+        datasourceUid: loki
+        spanStartTimeShift: -5m
+        spanEndTimeShift: 5m
+        customQuery: true
+        query: '{project=~"zhurnal_.+"} |= "$${__trace.traceId}"'

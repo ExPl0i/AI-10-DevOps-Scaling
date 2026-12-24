@@ -1,0 +1,164 @@
+# Учебный стенд Темы 4 «Основы DevOps»: проект Compose devops_lab.
+# Поднимается одной командой:  python infra/setup.py
+#   forgejo   хранилище Git, запросы на слияние, реестр образов и конвейер: http://localhost:3000
+#   runner    исполнитель конвейера: берет задания у forgejo и запускает каждое в новом контейнере
+# Профиль observe – наблюдение за системой (с Т4.Б1.3):  python infra/setup.py --observe
+#   loki      хранилище журналов: http://localhost:3100
+#   alloy     сборщик: читает журналы контейнеров и отправляет в loki
+#   grafana   поиск и панели: http://localhost:3001
+#   prometheus    метрики и правила: http://localhost:9090 (с Т4.Б1.4)
+#   alertmanager  рассылка оповещений: http://localhost:9093 (с Т4.Б1.4)
+# Данные лежат на томах и переживают остановку:  docker compose -p devops_lab stop
+# Система «Бортовой журнал» живет отдельно, в своих проектах Compose.
+
+name: devops_lab
+
+services:
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:17.0.4
+    restart: unless-stopped
+    environment:
+      FORGEJO__server__ROOT_URL: http://localhost:3000/      # этот адрес видит браузер и git на компьютере
+      FORGEJO__server__DISABLE_SSH: "true"
+      FORGEJO__security__INSTALL_LOCK: "true"                # без страницы первоначальной установки
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__actions__ENABLED: "true"
+      FORGEJO__actions__DEFAULT_ACTIONS_URL: http://forgejo:3000   # готовые действия – из этого же Forgejo, без интернета
+      FORGEJO__repository__DEFAULT_BRANCH: main
+      FORGEJO__time__DEFAULT_UI_LOCATION: ${LAB_TIMEZONE:-Asia/Novokuznetsk}      # время на страницах
+      FORGEJO__cron__ENABLED: "true"
+      FORGEJO__log__LEVEL: Warn
+      HTTP_PROXY: ${LAB_HTTP_PROXY:-}                        # прокси сети класса, если он есть (заполняет setup.py)
+      HTTPS_PROXY: ${LAB_HTTPS_PROXY:-}
+      NO_PROXY: ${LAB_NO_PROXY:-}
+    volumes:
+      - forgejo:/data
+    ports:
+      - "127.0.0.1:3000:3000"                                # только для этого компьютера
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+      start_interval: 1s
+    networks: [lab]
+
+  runner:
+    image: code.forgejo.org/forgejo/runner:13.3.0
+    restart: unless-stopped
+    user: "0:0"                                              # нужен доступ к /var/run/docker.sock
+    command: ["forgejo-runner", "daemon", "--config", "/etc/runner/config.yaml",
+              "--url", "http://forgejo:3000/", "--uuid", "${RUNNER_UUID:-}", "--token-url", "file:/etc/runner/token"]
+    volumes:
+      - ./runner:/etc/runner:ro
+      - runner:/data
+      - /var/run/docker.sock:/var/run/docker.sock            # исполнитель запускает контейнеры заданий
+    depends_on:
+      forgejo:
+        condition: service_healthy
+    networks: [lab]
+
+  loki:
+    image: grafana/loki:3.6.24
+    profiles: [observe]
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - ./observe/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki:/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+    networks: [lab]
+
+  alloy:
+    image: grafana/alloy:v1.23.0
+    profiles: [observe]
+    restart: unless-stopped
+    user: "0:0"                                              # нужен доступ к /var/run/docker.sock
+    command: ["run", "--disable-reporting", "--storage.path=/var/lib/alloy", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./observe/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy:/var/lib/alloy                                 # до какой строки каждый журнал уже прочитан
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on: [loki]
+    networks: [lab]
+
+  grafana:
+    image: grafana/grafana:12.4.18
+    profiles: [observe]
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"                      # без пароля: порт открыт только этому компьютеру
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Editor
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"                 # не скачивать дополнения из интернета
+      GF_USERS_DEFAULT_LANGUAGE: ru-RU
+      GF_LOG_LEVEL: warn
+    volumes:
+      - ./observe/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./observe/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - grafana:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on: [loki]
+    networks: [lab]
+
+  prometheus:
+    image: prom/prometheus:v3.13.7
+    profiles: [observe]
+    restart: unless-stopped
+    user: "0:0"                                              # нужен доступ к /var/run/docker.sock
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus",
+              "--storage.tsdb.retention.time=7d", "--web.enable-lifecycle",
+              "--web.enable-admin-api"]                      # удалять числа снесенного стенда; порт открыт только для своих
+    volumes:
+      - ./observe/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus:/prometheus
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks: [lab]
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    profiles: [observe]
+    restart: unless-stopped
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager",
+              "--cluster.listen-address="]                   # один экземпляр: соседей не искать
+    volumes:
+      - ./observe/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks: [lab]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0                       # с 2.21 Grafana 12.4 его не понимает: убран адрес /api/services
+    profiles: [observe]
+    restart: unless-stopped
+    command: ["--config=/etc/jaeger/jaeger.yaml"]
+    environment:
+      OTEL_TRACES_SAMPLER: always_off                        # не отправлять трассы самого Jaeger
+    mem_limit: 700m
+    volumes:
+      - ./observe/jaeger.yaml:/etc/jaeger/jaeger.yaml:ro
+    ports:
+      - "127.0.0.1:16686:16686"
+    networks: [lab]
+
+networks:
+  lab:
+    name: devops_lab                                         # в эту же сеть исполнитель включает контейнеры заданий
+
+volumes:
+  forgejo:
+  runner:
+  loki:
+  alloy:
+  grafana:
+  prometheus:
+  alertmanager:

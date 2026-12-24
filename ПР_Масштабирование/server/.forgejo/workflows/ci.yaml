@@ -1,0 +1,164 @@
+# Конвейер «Бортового журнала»: проверка, сборка образов, выпуск на стенд. Журнал запусков – в Forgejo,
+# вкладка «Действия» репозитория.
+name: ci
+
+on:                                          # события, по которым запускается конвейер
+  push:
+    branches: [main]                         # слияние или отправка прямо в основную ветку
+  pull_request:                              # запрос на слияние: проверяется то, что получится после слияния
+
+env:
+  IMAGES: localhost:3000/${{ github.repository }}    # реестр образов – в том же Forgejo
+  VERSION: ${{ github.sha }}                         # версия = номер коммита: тег образа и ответ /api/health
+
+jobs:
+  lint:                                      # стиль кода и частые ошибки
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Ruff
+        run: |
+          pip install --quiet ruff==0.17.8
+          ruff check --output-format=concise .
+
+  unit:                                      # быстрые тесты, без базы и сети
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Кэш библиотек
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ hashFiles('requirements-test.txt') }}
+      - name: Библиотеки
+        run: pip install --quiet -r requirements-test.txt
+      - name: Быстрые тесты
+        run: pytest tests/unit
+
+  integration:                               # тесты с базой и Redis, отчет покрытия
+    runs-on: ubuntu-latest
+    needs: [lint, unit]                      # медленное задание начинается, только если быстрые зеленые
+    services:                                # служебные контейнеры: живут, пока идет задание
+      db:
+        image: postgres:18.7
+        env:
+          POSTGRES_PASSWORD: superuser_pw    # база на одну минуту, поэтому пароль можно не прятать
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 1s --health-retries 60
+      redis:
+        image: redis:8.12.0-alpine
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 1s --health-retries 60
+    env:
+      DATABASE_URL: postgresql://zhurnal:test_pw@db:5432/zhurnal_test
+      REDIS_URL: redis://redis:6379/0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ hashFiles('requirements-test.txt') }}
+      - name: Библиотеки
+        run: pip install --quiet -r requirements-test.txt
+      - name: Роли и базы
+        run: psql "postgresql://postgres:superuser_pw@db:5432/postgres" -v password=test_pw -f db/setup.sql
+      - name: Все тесты и покрытие
+        run: pytest --cov --cov-report=term --cov-report=html --cov-fail-under=75
+      - name: Сохранить отчет покрытия
+        if: always()                         # отчет нужнее всего, когда порог не пройден
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: htmlcov/
+
+  model:                                     # Т4.Б2.1: экспорт в ONNX, сверка с эталонами, файлы выпуска
+    runs-on: ubuntu-latest
+    needs: [lint]                            # тестов системы не ждет: они о модели ничего не знают
+    steps:
+      - uses: actions/checkout@v5
+      - name: Экспорт и сверка               # сверка – шаг сборки: расхождение останавливает конвейер
+        run: docker build --progress plain -f model/Dockerfile --target files --output release .
+      - name: Сохранить файлы модели
+        uses: actions/upload-artifact@v4
+        with:
+          name: model
+          path: release/
+
+  images:                                    # З1–З3: собрать, проверить и отправить в реестр
+    runs-on: ubuntu-latest
+    needs: [integration, model]              # образ собирается только из проверенного кода и сверенной модели
+    steps:
+      - uses: actions/checkout@v5
+      - name: Собрать образы
+        run: |
+          for name in gateway trips vision reports notifications model; do
+            docker build --quiet --build-arg VERSION -f $name/Dockerfile -t $IMAGES/$name:$VERSION .
+          done
+      - name: Проверить уязвимости
+        run: |
+          for name in gateway trips vision reports notifications model; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v zhurnal_trivy:/root/.cache/trivy \
+              aquasec/trivy:0.77.0 image --quiet --scanners vuln --severity CRITICAL --ignore-unfixed \
+              --exit-code 1 $IMAGES/$name:$VERSION
+          done
+      - name: Состав образов                 # повышенная сложность: перечень библиотек каждого образа (SBOM)
+        run: |
+          mkdir sbom
+          for name in gateway trips vision reports notifications model; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v zhurnal_trivy:/root/.cache/trivy \
+              aquasec/trivy:0.77.0 image --quiet --format cyclonedx $IMAGES/$name:$VERSION > sbom/$name.json
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom/
+      - name: Отправить в реестр
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          echo "$REGISTRY_TOKEN" | docker login localhost:3000 -u ${{ github.repository_owner }} --password-stdin
+          for name in gateway trips vision reports notifications model; do
+            docker push --quiet $IMAGES/$name:$VERSION
+          done
+
+  smoke:                                     # З4: система поднимается из этих самых образов
+    runs-on: ubuntu-latest
+    needs: [images]
+    env:
+      COMPOSE_FILE: compose.prod.yaml
+      COMPOSE_PROJECT_NAME: zhurnal_smoke    # свои контейнеры и тома, стенд эксплуатации не задет
+      POSTGRES_PASSWORD: smoke_pw            # база на две минуты, пароль можно не прятать
+      PORT: "0"                              # любой свободный порт: 8080 занят стендом
+    steps:
+      - uses: actions/checkout@v5
+      - name: Поднять систему
+        run: docker compose up -d --wait --wait-timeout 180
+      - name: Короткая проверка
+        run: docker compose exec -T gateway python - http://127.0.0.1:8000 $VERSION < tools/smoke.py
+      - name: Журналы, если что-то не так
+        if: failure()
+        run: docker compose logs --tail 40
+      - name: Убрать за собой
+        if: always()
+        run: docker compose down -v
+
+  deploy:                                    # З5: выпуск на стенд эксплуатации
+    runs-on: ubuntu-latest
+    needs: [smoke]
+    if: github.ref == 'refs/heads/main'      # из запроса на слияние выпуска нет
+    env:
+      COMPOSE_FILE: compose.prod.yaml        # имя проекта zhurnal_prod записано в самом файле
+      POSTGRES_PASSWORD: ${{ secrets.PROD_POSTGRES_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Запомнить прежний выпуск       # повышенная сложность
+        run: echo "OLD=$(docker compose exec -T gateway printenv VERSION || true)" >> "$GITHUB_ENV"
+      - name: Скачать образы
+        run: docker compose pull --quiet
+      - name: Обновить стенд
+        run: docker compose up -d --wait --wait-timeout 180 --remove-orphans
+      - name: Проверить, что работает именно эта версия
+        run: docker compose exec -T gateway python - http://127.0.0.1:8000 $VERSION < tools/smoke.py
+      - name: Вернуть прежний выпуск         # повышенная сложность: задание остается красным, но стенд работает
+        if: failure() && env.OLD != ''
+        run: VERSION=$OLD docker compose up -d --wait --wait-timeout 180

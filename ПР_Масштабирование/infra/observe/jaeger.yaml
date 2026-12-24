@@ -1,0 +1,35 @@
+# Jaeger 2: принимает участки по протоколу OTLP, собирает из них трассы и показывает на странице localhost:16686.
+# Трассы лежат в памяти: перезапуск контейнера их стирает. В эксплуатации их складывают в базу, например Cassandra.
+service:
+  extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [jaeger_storage_exporter]
+  telemetry:
+    logs: {level: warn}
+    metrics: {level: none}
+
+extensions:
+  healthcheckv2:
+    use_v2: true
+    http: {endpoint: "0.0.0.0:13133"}
+  jaeger_storage:
+    backends:
+      memory_store:
+        memory: {max_traces: 5000}               # старые трассы вытесняются новыми
+  jaeger_query:
+    storage: {traces: memory_store}
+    http: {endpoint: "0.0.0.0:16686"}
+
+receivers:
+  otlp:
+    protocols:
+      http: {endpoint: "0.0.0.0:4318"}
+
+processors:
+  batch: {timeout: 200ms}
+
+exporters:
+  jaeger_storage_exporter: {trace_storage: memory_store}

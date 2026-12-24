@@ -1,0 +1,31 @@
+# Откат стенда к прошлому выпуску. Запускает человек: вкладка «Действия» → rollback → «Запустить рабочий процесс».
+# Ничего не собирается: образы прошлого выпуска уже лежат в реестре.
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Полный номер коммита прошлого выпуска
+        required: true
+
+env:
+  IMAGES: localhost:3000/${{ github.repository }}
+  VERSION: ${{ inputs.version }}             # в командах – только $VERSION: текст человека не попадает в код скрипта
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: compose.prod.yaml
+      POSTGRES_PASSWORD: ${{ secrets.PROD_POSTGRES_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v5            # файлы – тоже из прошлого выпуска: состав системы мог измениться
+        with:
+          ref: ${{ inputs.version }}
+      - name: Скачать образы
+        run: docker compose pull --quiet
+      - name: Вернуть прошлый выпуск
+        run: docker compose up -d --wait --wait-timeout 180 --remove-orphans
+      - name: Проверить, что работает именно он
+        run: docker compose exec -T gateway python - http://127.0.0.1:8000 $VERSION < tools/smoke.py

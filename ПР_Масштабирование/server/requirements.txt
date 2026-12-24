@@ -1,0 +1,21 @@
+# «Бортовой журнал»: шлюз и сервисы trips, vision, reports. Python 3.12.
+# PyTorch нужен только для экспорта модели: pip install -r model/requirements.txt
+# fastapi[standard] ставит Uvicorn (сервер для каждого сервиса) и httpx (клиент для вызовов между сервисами).
+fastapi[standard]==0.165.0
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+redis==8.2.0
+celery[redis]==5.7.0            # очередь задач, повторы, расписание (Т3.Б2.4)
+pydantic-settings==2.16.3
+prometheus-client==0.27.0        # метрики (Т4.Б1.4)
+# трассировка (Т4.Б1.5)
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-instrumentation-fastapi==0.67b2
+opentelemetry-instrumentation-httpx==0.67b2
+opentelemetry-instrumentation-psycopg==0.67b2
+opentelemetry-instrumentation-celery==0.67b2
+numpy==2.5.5
+pillow==13.0.0
+onnxruntime==1.32.0             # считает модель (Т4.Б2.1); PyTorch, ONNX для экспорта – в model/requirements.txt
+pytest>=8.0

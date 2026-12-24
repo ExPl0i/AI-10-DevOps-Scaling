@@ -1,0 +1,6 @@
+# Покрытие считается по коду сервисов, которые проверяют эти тесты. Сервис vision с моделью – отдельная история (Блок 2).
+[run]
+source = common, gateway, trips, reports, notifications
+
+[report]
+skip_empty = true

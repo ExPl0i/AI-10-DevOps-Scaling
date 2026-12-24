@@ -1,0 +1,13 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+.env
+.service_*.log
+.env.docker
+.coverage
+htmlcov/
+.ruff_cache/
+# файлы модели, которые делают python -m model.export и model.quantize: их собирает конвейер, а не хранит Git
+model/release/
+model/quantized/

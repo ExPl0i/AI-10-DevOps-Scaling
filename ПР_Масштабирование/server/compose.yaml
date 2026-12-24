@@ -1,0 +1,254 @@
+# «Бортовой журнал» целиком: база, создание таблиц, три сервиса, три копии vision и шлюз (Т3.Б1.5);
+# Redis и воркеры распознавания пакетов снимков (Т3.Б2.3); воркеры и расписание Celery (Т3.Б2.4);
+# поток событий events:trips и сервис уведомлений (Т3.Б2.5).
+#   docker compose up -d --build              собрать образы и поднять всю систему
+#   docker compose ps                         что запущено; у db и vision – состояние проверки здоровья
+#   docker compose logs -f gateway            журнал одного сервиса
+#   docker compose up -d --build --no-deps reports    обновить один сервис, остальные работают (З6)
+#   docker compose up -d --build --scale worker=3     то же, воркеров – три (Т3.Б2.3, З4)
+#   docker compose logs -f worker beat        журнал воркеров Celery и расписания (Т3.Б2.4)
+#   docker compose logs -f reports notifications    потребители событий (Т3.Б2.5)
+#   docker compose exec redis redis-cli XINFO GROUPS events:trips   группы потребителей потока (Т3.Б2.5)
+#   docker compose down                       остановить и удалить контейнеры; том базы остается (З2)
+#   docker compose down -v                    то же и удалить тома: все данные базы пропадут
+# Пароль базы – только в файле .env рядом с этим файлом (POSTGRES_PASSWORD); в Git он не попадает.
+# Compose подставляет ${POSTGRES_PASSWORD} из .env, но сам файл .env в контейнеры не передает.
+
+# Общие настройки сервисов на Python: якорь &python-service, вставка <<: *python-service
+x-python-service: &python-service
+  restart: unless-stopped                              # упал – Docker поднимет снова (З6)
+  networks: [back]                                     # только внутренняя сеть: снаружи не достать (З4)
+  depends_on: &after-migrate
+    migrate:
+      condition: service_completed_successfully       # таблицы уже созданы
+
+x-environment: &environment
+  DATABASE_URL: postgresql://zhurnal:${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в файле .env}@db:5432/zhurnal
+  TRIPS_URL: http://trips:8000                         # соседи – по имени сервиса Compose
+  VISION_URL: http://vision:8000
+  REPORTS_URL: http://reports:8000
+  NOTIFICATIONS_URL: http://notifications:8000
+  REDIS_URL: redis://redis:6379/0                     # Redis (Т3.Б2.3); поток событий events:trips (Т3.Б2.5)
+  CELERY_BROKER_URL: redis://redis:6379/0             # брокер Celery: очередь задач (Т3.Б2.4)
+  CELERY_RESULT_BACKEND: redis://redis:6379/1         # хранилище результатов задач Celery
+  REQUEST_TIMEOUT: "5"
+  LOG_LEVEL: INFO
+
+services:
+  db:
+    image: postgres:18.7
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: zhurnal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в файле .env}
+      POSTGRES_DB: zhurnal
+    volumes:
+      - pgdata:/var/lib/postgresql                     # том: данные переживают docker compose down (З2)
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro # первый запуск: база zhurnal_test, роли сервисов
+    healthcheck:
+      # -h 127.0.0.1: при первом запуске PostgreSQL сначала поднимает временный сервер без сети, выполняет
+      # скрипты initdb и перезапускается. Проверка по сети не считает базу готовой, пока не запущен настоящий сервер.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U zhurnal -d zhurnal"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+      start_interval: 1s
+    networks: [back]                                   # порт 5432 наружу не пробрасывается (З4)
+
+  # Одноразовая задача: создает схемы и таблицы сервисов и завершается. Сервисы с данными ждут ее успеха.
+  migrate:
+    image: postgres:18.7                               # нужен только psql, а он есть в образе базы
+    environment:
+      PGHOST: db
+      PGUSER: zhurnal
+      PGPASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в файле .env}
+      PGDATABASE: zhurnal
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-q",
+              "-f", "/schema/trips.sql", "-f", "/schema/vision.sql", "-f", "/schema/reports.sql",
+              "-f", "/schema/notifications.sql"]
+    volumes:
+      - ./trips/schema.sql:/schema/trips.sql:ro
+      - ./vision/schema.sql:/schema/vision.sql:ro
+      - ./reports/schema.sql:/schema/reports.sql:ro
+      - ./notifications/schema.sql:/schema/notifications.sql:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [back]
+
+  # Брокер и хранилище результатов Celery (Т3.Б2.3, Т3.Б2.4). --appendonly yes: Redis записывает каждую команду в файл на томе
+  # redisdata и после перезапуска восстанавливает очередь – поставленные задачи не пропадают.
+  redis:
+    image: redis:8.12.0-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+      start_interval: 1s
+    networks: [back]                                   # порт 6379 наружу не пробрасывается
+
+  # Т3.Б2.5: trips публикует события в Redis, reports и notifications читают их. Без Redis сервисы работают:
+  # trips завершает поездки (события ждут в исходящем ящике), потребители ждут Redis и подключаются сами.
+  # Поэтому достаточно условия service_started: ждать здоровья Redis им не нужно.
+  trips:
+    <<: *python-service
+    build: {context: ., dockerfile: trips/Dockerfile}
+    environment: *environment
+    depends_on:
+      <<: *after-migrate
+      redis:
+        condition: service_started
+
+  reports:
+    <<: *python-service
+    build: {context: ., dockerfile: reports/Dockerfile}
+    environment: *environment
+    depends_on:
+      <<: *after-migrate
+      redis:
+        condition: service_started
+
+  # З3: сервис уведомлений – вторая группа потребителей потока events:trips. Порта наружу нет:
+  # уведомления видны через шлюз, GET /api/notifications.
+  notifications:
+    <<: *python-service
+    build: {context: ., dockerfile: notifications/Dockerfile}
+    environment: *environment
+    depends_on:
+      <<: *after-migrate
+      redis:
+        condition: service_started
+
+  # Файлы модели (Т4.Б2.1): контейнер кладет их на том models и завершается. Собирает их model/Dockerfile
+  model:
+    build: {context: ., dockerfile: model/Dockerfile}
+    restart: "no"
+    network_mode: none
+    volumes:
+      - models:/models
+
+  # Три копии (З5): у копий нет своего имени контейнера и своего порта, состояние – только в базе.
+  # Проверку здоровья по /ready задает HEALTHCHECK образа (Т3.Б1.4).
+  vision:
+    <<: *python-service
+    build: {context: ., dockerfile: vision/Dockerfile}
+    environment:
+      <<: *environment
+      MODEL_THREADS: "2"                               # три копии делят процессор: по 2 потока каждой
+    volumes:
+      - models:/models:ro                              # файл модели – на томе, только чтение (Т3.Б1.4)
+    depends_on:
+      <<: *after-migrate
+      model:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy                     # пакеты снимков уходят в Celery через Redis
+    deploy:
+      replicas: 3
+
+  # Воркер Celery (Т3.Б2.4) – тот же образ, что у vision, но другая команда. Адресов HTTP у воркера нет,
+  # поэтому порта нет, а проверка здоровья образа (HEALTHCHECK опрашивает /ready) отключена: иначе Docker
+  # считал бы каждый воркер нездоровым, и docker compose up --wait завершался бы ошибкой.
+  # Два способа масштабирования (повышенная сложность):
+  #   docker compose up -d --scale worker=3            три контейнера воркеров
+  #   WORKER_CONCURRENCY=2 docker compose up -d        в каждом контейнере два процесса воркера
+  worker:
+    <<: *python-service
+    build: {context: ., dockerfile: vision/Dockerfile}
+    command: ["celery", "-A", "vision.celery_app", "worker", "--loglevel", "INFO",
+              "--concurrency", "${WORKER_CONCURRENCY:-1}"]
+    environment:
+      <<: *environment
+      MODEL_THREADS: "1"                               # процесс воркера распознает по одному снимку: хватает потока
+      TASK_DELAY: ${TASK_DELAY:-0.2}                   # имитация большой модели, с на снимок
+      TASK_SOFT_LIMIT: ${TASK_SOFT_LIMIT:-30}          # З4: мягкое ограничение времени задачи, с
+      TASK_HARD_LIMIT: ${TASK_HARD_LIMIT:-60}          # З4: жесткое ограничение, с
+    volumes:
+      - models:/models:ro
+    healthcheck:
+      disable: true
+    depends_on:
+      <<: *after-migrate
+      model:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  # З6: расписание периодических задач. Ровно одна копия: две копии beat отправили бы каждую задачу дважды.
+  # Beat только ставит задачи в очередь по расписанию, выполняют их воркеры. Модель ему не нужна.
+  # Файл состояния расписания – в /tmp: папка /app в образе принадлежит root, а процесс работает от имени app.
+  beat:
+    <<: *python-service
+    build: {context: ., dockerfile: vision/Dockerfile}
+    command: ["celery", "-A", "vision.celery_app", "beat", "--loglevel", "INFO",
+              "--schedule", "/tmp/celerybeat-schedule"]
+    environment: *environment
+    healthcheck:
+      disable: true
+    depends_on:
+      <<: *after-migrate
+      redis:
+        condition: service_healthy
+
+  gateway:
+    <<: *python-service
+    build: {context: ., dockerfile: gateway/Dockerfile}
+    environment:
+      <<: *environment
+      DATABASE_URL: ""                                 # шлюзу база не нужна
+    ports:
+      - "127.0.0.1:8000:8000"                          # единственный порт системы, только для этого компьютера
+    networks: [front, back]
+    depends_on:                                        # шлюз запускается, когда сервисы готовы (З3)
+      trips:
+        condition: service_started
+      reports:
+        condition: service_started
+      notifications:
+        condition: service_started
+      vision:
+        condition: service_healthy                     # модель загружена во всех копиях
+
+  # Повышенная сложность: профили. Эти сервисы не запускаются обычной командой up.
+  # docker compose --profile test run --rm smoke     проверка системы снаружи шлюза
+  # docker compose --profile debug run --rm toolbox  контейнер для отладки внутри закрытой сети
+  smoke:
+    image: python:3.12.16-slim
+    profiles: [test]
+    command: ["python", "/tools/smoke.py", "http://gateway:8000"]
+    volumes:
+      - ./tools:/tools:ro
+    networks: [front]
+
+  # Т3.Б2.2, З5: генератор нагрузки tools/load.py внутри сети системы (образ шлюза: в нем уже есть httpx).
+  # docker compose --profile test run --rm load http://gateway:8000/api/trips/1 --total 2000 --concurrency 50
+  load:
+    build: {context: ., dockerfile: gateway/Dockerfile}
+    profiles: [test]
+    entrypoint: ["python", "/tools/load.py"]
+    volumes:
+      - ./tools:/tools:ro
+    networks: [back]
+
+  toolbox:
+    image: python:3.12.16-slim
+    profiles: [debug]
+    command: ["python", "-c", "import urllib.request as u; print(u.build_opener(u.ProxyHandler({})).open('http://trips:8000/health').read().decode())"]
+    networks: [back]
+
+networks:
+  front: {}                                            # сеть шлюза: через нее пробрасывается порт 8000
+  back:
+    internal: true                                     # внутренняя: нет выхода наружу и нет проброса портов
+
+volumes:
+  pgdata:
+  redisdata:                                           # файл команд Redis: очередь переживает перезапуск
+  models:

@@ -1,0 +1,2 @@
+# Все записи одного запроса во всех сервисах
+{project="$project"} |= "$request_id" | json | request_id="$request_id"

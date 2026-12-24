@@ -1,0 +1,24 @@
+# Настройки исполнителя конвейера. Секрет исполнителя лежит рядом, в файле token (создает setup.py, в Git не попадает).
+log:
+  level: info
+  job_level: info
+
+runner:
+  capacity: 1                     # одно задание одновременно: на компьютере ученика 16 ГБ памяти
+  timeout: 30m
+  fetch_interval: 1s
+  env_file: /etc/runner/job.env   # прокси сети класса для контейнеров заданий (создает setup.py)
+  labels:
+    # runs-on: ubuntu-latest в файле конвейера – это контейнер из образа zhurnal-ci:1 (папка ci-image)
+    - "ubuntu-latest:docker://zhurnal-ci:1"
+
+cache:
+  enabled: true
+  dir: /data/cache
+  host: runner                    # под этим именем исполнителя видят контейнеры заданий
+  proxy_port: 8088
+
+container:
+  network: devops_lab
+  docker_host: automount          # заданиям доступен Docker этого компьютера: они собирают образы и обновляют стенд
+  force_pull: false

@@ -1,0 +1,9 @@
+# Проверка перед коммитом: те же правила ruff.toml, что и в конвейере. Включается командой  pre-commit install
+repos:
+  - repo: local                       # инструмент берется с этого компьютера, интернет не нужен
+    hooks:
+      - id: ruff
+        name: Ruff
+        entry: python -m ruff check --force-exclude
+        language: system
+        types: [python]

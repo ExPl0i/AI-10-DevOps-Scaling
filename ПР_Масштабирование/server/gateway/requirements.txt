@@ -1,0 +1,11 @@
+# Библиотеки сервиса gateway – только то, что он импортирует (PyTorch и NumPy ему не нужны; базы у шлюза нет, поэтому нет и psycopg).
+fastapi==0.165.0
+uvicorn==0.54.0
+httpx==0.28.1
+pydantic-settings==2.16.3
+prometheus-client==0.27.0            # метрики (Т4.Б1.4)
+# трассировка (Т4.Б1.5)
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-instrumentation-fastapi==0.67b2
+opentelemetry-instrumentation-httpx==0.67b2

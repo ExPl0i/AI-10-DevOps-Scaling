@@ -1,0 +1,23 @@
+# Цель: за 30 дней без ответа 5xx обходятся 99,5 % запросов к шлюзу. Бюджет ошибок – 0,5 % запросов.
+# Правила одинаковы для всех стендов: метка project показывает, где сбой.
+groups:
+  - name: slo
+    rules:
+      # Доля ошибок считается один раз под коротким именем, потом ею пользуется оповещение
+      - record: project:error_ratio:rate5m
+        expr: |
+          sum by (project) (rate(http_requests_total{service="gateway", status=~"5.."}[5m]))
+            / sum by (project) (rate(http_requests_total{service="gateway"}[5m]))
+      - record: project:error_ratio:rate1h
+        expr: |
+          sum by (project) (rate(http_requests_total{service="gateway", status=~"5.."}[1h]))
+            / sum by (project) (rate(http_requests_total{service="gateway"}[1h]))
+
+      # Бюджет расходуется в 14,4 раза быстрее нормы: за час уйдет 2 % месячного бюджета.
+      # Окно 1 ч – сбой заметный, окно 5 мин – сбой идет прямо сейчас.
+      - alert: BudgetBurnFast
+        expr: project:error_ratio:rate1h > 14.4 * 0.005 and project:error_ratio:rate5m > 14.4 * 0.005
+        labels:
+          severity: page
+        annotations:
+          summary: "Стенд {{ $labels.project }}: за час {{ $value | humanizePercentage }} запросов закончились ошибкой 5xx"

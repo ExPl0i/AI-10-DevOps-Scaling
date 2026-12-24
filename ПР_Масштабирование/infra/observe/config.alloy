@@ -1,0 +1,54 @@
+// Alloy: сборщик журналов. Путь строки: контейнер -> Docker -> Alloy -> Loki.
+// Сервисы о нем не знают: они просто пишут в стандартный вывод.
+
+// 1. Какие контейнеры есть на этом компьютере
+discovery.docker "all" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "2s"
+}
+
+// 2. Нужны только стенды «Бортового журнала». Метки берутся из имени проекта и сервиса Compose
+discovery.relabel "zhurnal" {
+  targets = discovery.docker.all.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = "zhurnal_(prod|proverka)"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+// 3. Чтение журналов найденных контейнеров
+loki.source.docker "zhurnal" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.relabel.zhurnal.output
+  forward_to       = [loki.process.json.receiver]
+  refresh_interval = "2s"
+}
+
+// 4. Из строки JSON берется уровень: у него всего несколько значений, поэтому он может быть меткой.
+//    request_id меткой не становится: у каждого запроса он свой, и Loki завел бы поток на каждый запрос
+loki.process "json" {
+  forward_to = [loki.write.local.receiver]
+
+  stage.json {
+    expressions = { level = "level" }
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

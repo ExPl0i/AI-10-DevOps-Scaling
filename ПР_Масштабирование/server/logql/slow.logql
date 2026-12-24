@@ -1,0 +1,7 @@
+# Пять самых долгих запросов к шлюзу за последние 5 минут
+topk(5, max_over_time(
+  {project="$project", service="gateway"}
+    | json event="event", method="method", path="path", request_id="request_id", duration_ms="duration_ms"
+    | event="http_request"
+    | unwrap duration_ms [5m]
+) by (method, path, request_id))

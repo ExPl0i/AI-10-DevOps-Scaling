@@ -1,0 +1,4 @@
+# Число ответов 5xx по сервисам за последние 5 минут
+sum by (service) (count_over_time(
+  {project="$project"} | json event="event", status="status" | event="http_request" | status >= 500 [5m]
+))

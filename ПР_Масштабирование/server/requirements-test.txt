@@ -1,0 +1,21 @@
+# Библиотеки заданий конвейера: проверка стиля и тесты сервисов trips, reports, notifications и шлюза,
+# а с Т4.Б2.1 – еще и ответа vision на снимок. PyTorch, ONNX Runtime и Celery здесь нет: сеть в этих тестах
+# заменена готовыми числами, и установка идет секунды.
+fastapi==0.165.0
+uvicorn==0.54.0
+httpx==0.28.1
+pydantic-settings==2.16.3
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+redis==8.2.0
+prometheus-client==0.27.0
+pytest==9.2.0
+pytest-cov==7.1.0
+numpy==2.5.5
+pillow==13.0.0
+# трассировка (Т4.Б1.5)
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-instrumentation-fastapi==0.67b2
+opentelemetry-instrumentation-httpx==0.67b2
+opentelemetry-instrumentation-psycopg==0.67b2

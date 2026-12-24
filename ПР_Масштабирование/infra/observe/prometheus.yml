@@ -1,0 +1,50 @@
+# Prometheus сам ходит за метриками: раз в 5 секунд спрашивает адрес /metrics каждого сервиса стендов.
+# В настоящей эксплуатации обычно 15–60 секунд, на занятии хочется видеть изменения сразу.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+# Правила лежат в репозитории (server/observability/prometheus), сюда их копирует infra/observability.py
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: zhurnal
+    # Список контейнеров дает Docker: новый выпуск находится сам, адреса записывать не нужно
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+        match_first_network: false
+    relabel_configs:
+      # только стенды «Бортового журнала»
+      - source_labels: [__meta_docker_container_label_com_docker_compose_project]
+        regex: zhurnal_(prod|proverka)
+        action: keep
+      # только порт 8000: у базы и Redis метрик нет
+      - source_labels: [__meta_docker_port_private]
+        regex: "8000"
+        action: keep
+      # контейнер может стоять в двух сетях, нужна внутренняя: к ней подключен Prometheus
+      - source_labels: [__meta_docker_container_label_com_docker_compose_project]
+        target_label: __tmp_network
+        replacement: ${1}_back
+      - source_labels: [__meta_docker_network_name]
+        target_label: __tmp_network
+        action: keepequal
+      # beat только ставит задачи по расписанию, *-tables и model завершаются сразу
+      - source_labels: [__meta_docker_container_label_com_docker_compose_service]
+        regex: beat|model|.+-tables
+        action: drop
+      # понятные метки: стенд, сервис, контейнер
+      - source_labels: [__meta_docker_container_label_com_docker_compose_project]
+        target_label: project
+      - source_labels: [__meta_docker_container_label_com_docker_compose_service]
+        target_label: service
+      - source_labels: [__meta_docker_container_name]
+        regex: /(.+)
+        target_label: instance

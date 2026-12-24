@@ -1,0 +1,220 @@
+# Стенд эксплуатации «Бортового журнала»: система из готовых образов реестра. Здесь ничего не собирается.
+# Обновляет стенд конвейер. Команды для человека (нужны те же три переменные):
+#   VERSION            номер коммита, из которого собраны образы: он же тег образа
+#   POSTGRES_PASSWORD  пароль базы стенда, в конвейере – секрет PROD_POSTGRES_PASSWORD
+#   PORT               порт шлюза на этом компьютере, обычно 8080; 0 – любой свободный
+#
+# Чем отличается от compose.yaml:
+#   нет build:         стенд скачивает образы, которые прошли проверки, и не собирает свои
+#   нет папок с диска  файл запускает задание конвейера, оно само работает в контейнере, и путей вида ./model
+#                      на компьютере нет. Все, что нужно системе, лежит в образах
+#   готовность         у каждого сервиса есть проверка: docker compose up --wait ждет, пока все ответят
+
+name: zhurnal_prod
+
+x-logging: &logging                                    # журналы контейнеров не займут весь диск: 3 файла по 10 МБ
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+
+x-service: &service
+  logging: *logging
+  restart: unless-stopped
+  networks: [back]
+  healthcheck: &health
+    test: ["CMD", "python", "-c",
+           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+    start_period: 60s
+    start_interval: 1s
+
+x-once: &once                                          # одноразовая задача: выполнилась и завершилась
+  restart: "no"
+  networks: [back]
+  environment: &environment
+    DATABASE_URL: postgresql://zhurnal:${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD}@db:5432/zhurnal
+    TRIPS_URL: http://trips:8000
+    VISION_URL: http://vision:8000
+    REPORTS_URL: http://reports:8000
+    NOTIFICATIONS_URL: http://notifications:8000
+    REDIS_URL: redis://redis:6379/0
+    CELERY_BROKER_URL: redis://redis:6379/0
+    CELERY_RESULT_BACKEND: redis://redis:6379/1
+    MODEL_THREADS: "1"                                  # копии распознавания маленькие, по половине процессора (Т4.Б2.3)
+    BATCH_SIZE: ${BATCH_SIZE:-32}                       # пакетирование на лету (Т4.Б2.2): наибольший пакет
+    BATCH_WAIT_MS: ${BATCH_WAIT_MS:-5}                  # и сколько первый снимок ждет остальных, мс
+    BATCH_ADAPTIVE: ${BATCH_ADAPTIVE:-false}
+    MODEL_CALL_DELAY_MS: ${MODEL_CALL_DELAY_MS:-0}      # цена вызова модели для опытов, мс: «видеокарта»
+    DEBUG_HANG: ${DEBUG_HANG:-false}                    # адрес «зависни», только для проверочного стенда (Т4.Б2.3)
+    LOG_SAMPLE: ${LOG_SAMPLE:-1}                        # доля успешных запросов в журнале доступа
+    OTLP_ENDPOINT: http://jaeger:4318                   # участки трасс; Jaeger подключает к сети infra/observability.py
+    TRACE_SAMPLE: ${TRACE_SAMPLE:-1}                    # доля трасс, которые сохраняются
+    STAND: ${COMPOSE_PROJECT_NAME}                      # трассы двух стендов лежат в одном Jaeger
+  command: ["python", "db.py", "init-db"]              # таблицы своего сервиса; те, что уже есть, не меняются
+  depends_on:
+    db:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:18.7
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: zhurnal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: zhurnal
+    configs:
+      - source: roles
+        target: /docker-entrypoint-initdb.d/01_roles.sql
+    volumes:
+      - pgdata:/var/lib/postgresql                     # данные переживают и выпуск, и откат
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U zhurnal -d zhurnal"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 60s
+      start_interval: 1s
+    networks: [back]
+
+  redis:
+    image: redis:8.12.0-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+      start_interval: 1s
+    networks: [back]
+
+  # Подготовка выпуска: каждый сервис создает свои таблицы своим же образом, веса модели копируются на том
+  trips-tables:
+    <<: *once
+    image: ${IMAGES:?задайте IMAGES}/trips:${VERSION:?задайте VERSION}
+  vision-tables:
+    <<: *once
+    image: ${IMAGES}/vision:${VERSION}
+  reports-tables:
+    <<: *once
+    image: ${IMAGES}/reports:${VERSION}
+  notifications-tables:
+    <<: *once
+    image: ${IMAGES}/notifications:${VERSION}
+  model:
+    image: ${IMAGES}/model:${VERSION}
+    restart: "no"
+    network_mode: none
+    volumes:
+      - models:/models
+
+  trips:
+    <<: *service
+    image: ${IMAGES}/trips:${VERSION}
+    environment: *environment
+    depends_on:
+      trips-tables: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  reports:
+    <<: *service
+    image: ${IMAGES}/reports:${VERSION}
+    environment: *environment
+    depends_on:
+      reports-tables: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  notifications:
+    <<: *service
+    image: ${IMAGES}/notifications:${VERSION}
+    environment: *environment
+    depends_on:
+      notifications-tables: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  vision:
+    <<: *service
+    image: ${IMAGES}/vision:${VERSION}
+    environment: *environment
+    deploy:
+      replicas: 3                                      # столько копий при первом запуске, дальше решает tools/autoscaler.py
+    cpus: 0.5                                          # предел одной копии: от него считается загрузка (Т4.Б2.3)
+    healthcheck:
+      <<: *health                                      # готов – значит модель загружена, поэтому /ready
+      interval: 3s                                     # три неудачи подряд – и через 10–15 секунд копия unhealthy
+      # проверка частая, поэтому легкая: сокет вместо urllib тратит в 4–5 раз меньше процессора
+      test: ["CMD", "python", "-c",
+             "import socket; s = socket.create_connection(('127.0.0.1', 8000), 2);
+             s.sendall(b'GET /ready HTTP/1.0\\r\\n\\r\\n'); assert b' 200 ' in s.recv(15)"]
+    volumes:
+      - models:/models:ro
+    depends_on: &after-model
+      vision-tables: {condition: service_completed_successfully}
+      model: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  worker:
+    <<: *service
+    image: ${IMAGES}/vision:${VERSION}
+    command: ["celery", "--quiet", "-A", "vision.celery_app", "worker", "--loglevel", "INFO", "--concurrency", "1"]
+    environment: {<<: *environment, SERVICE_NAME: worker}
+    healthcheck: {disable: true}
+    volumes:
+      - models:/models:ro
+    depends_on: *after-model
+
+  beat:
+    <<: *service
+    image: ${IMAGES}/vision:${VERSION}
+    command: ["celery", "--quiet", "-A", "vision.celery_app", "beat", "--loglevel", "INFO",
+              "--schedule", "/tmp/celerybeat-schedule"]
+    environment: {<<: *environment, SERVICE_NAME: beat}
+    healthcheck: {disable: true}
+    depends_on: *after-model
+
+  exporter:                                            # очередь и поток Redis в виде метрик (Т4.Б1.4)
+    <<: *service
+    image: ${IMAGES}/notifications:${VERSION}          # своего образа нет: нужны только Redis и папка common
+    command: ["python", "-m", "common.exporter"]
+    environment: *environment
+    depends_on:
+      redis: {condition: service_healthy}
+
+  gateway:
+    <<: *service
+    image: ${IMAGES}/gateway:${VERSION}
+    environment:
+      <<: *environment
+      DATABASE_URL: ""                                 # шлюзу база не нужна
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8000"
+    networks: [front, back]
+    depends_on:
+      trips: {condition: service_healthy}
+      reports: {condition: service_healthy}
+      notifications: {condition: service_healthy}
+      vision: {condition: service_healthy}
+
+configs:
+  roles:                                               # текст прямо здесь: файла на компьютере у задания нет
+    content: |
+      CREATE ROLE trips_svc NOLOGIN;
+      CREATE ROLE vision_svc NOLOGIN;
+      CREATE ROLE reports_svc NOLOGIN;
+      CREATE ROLE notifications_svc NOLOGIN;
+      GRANT trips_svc, vision_svc, reports_svc, notifications_svc TO zhurnal;
+
+networks:
+  front: {}
+  back:
+    internal: true
+
+volumes:
+  pgdata:
+  redisdata:
+  models:

@@ -1,0 +1,13 @@
+# Библиотеки сервиса vision: то же, что у trips, плюс NumPy, Pillow, ONNX Runtime, redis и Celery (Т3.Б2.4).
+# Тот же образ запускает воркер Celery (celery -A vision.celery_app worker) и расписание (beat).
+# PyTorch здесь нет (Т4.Б2.1): он нужен, чтобы учить модель и экспортировать ее, а не чтобы отвечать на снимки.
+fastapi==0.165.0
+uvicorn==0.54.0
+httpx==0.28.1
+pydantic-settings==2.16.3
+psycopg[binary]==3.3.9
+redis==8.2.0
+celery[redis]==5.7.0
+numpy==2.5.5
+pillow==13.0.0
+onnxruntime==1.32.0

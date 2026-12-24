@@ -1,0 +1,15 @@
+# Библиотеки сервиса trips – только то, что он импортирует (PyTorch и NumPy ему не нужны).
+fastapi==0.165.0
+uvicorn==0.54.0
+httpx==0.28.1
+pydantic-settings==2.16.3
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3                  # пул соединений с базой (Т3.Б2.2, З3)
+redis==8.2.0                         # поток событий events:trips (Т3.Б2.5)
+prometheus-client==0.27.0            # метрики (Т4.Б1.4)
+# трассировка (Т4.Б1.5)
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-instrumentation-fastapi==0.67b2
+opentelemetry-instrumentation-httpx==0.67b2
+opentelemetry-instrumentation-psycopg==0.67b2

@@ -1,0 +1,24 @@
+# Alertmanager решает, кому и как часто сообщать. Сами условия – в правилах Prometheus.
+route:
+  receiver: prod
+  group_by: [alertname, project]     # одинаковые оповещения одного стенда приходят одним сообщением
+  group_wait: 5s                     # подождать, не придут ли еще такие же (обычно 30 с)
+  group_interval: 10s                # как часто сообщать об изменениях в группе (обычно 5 мин)
+  repeat_interval: 4h                # напоминание, если сбой так и не устранен
+  routes:
+    - matchers: [project="zhurnal_proverka"]
+      receiver: proverka
+      # Этот стенд часто удаляют вместе с историей. Alertmanager об этом не знает и четыре часа считал бы,
+      # что о таком сбое уже сообщил. Повторное сообщение сервис уведомлений второй раз не записывает
+      repeat_interval: 30s
+
+# Получатель – сервис уведомлений того же стенда. Имена контейнеров полные: просто notifications есть у каждого стенда
+receivers:
+  - name: prod
+    webhook_configs:
+      - url: http://zhurnal_prod-notifications-1:8000/alerts
+        send_resolved: true
+  - name: proverka
+    webhook_configs:
+      - url: http://zhurnal_proverka-notifications-1:8000/alerts
+        send_resolved: true

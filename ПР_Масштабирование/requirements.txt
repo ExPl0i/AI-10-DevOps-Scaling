@@ -1,0 +1,9 @@
+# Библиотеки для работы на своем компьютере: тесты системы и заданий, нагрузочные испытания, проверка стиля.
+# PyTorch и ONNX на этом занятии не нужны: файл модели собирает образ model.
+-r server/requirements-test.txt
+celery[redis]==5.7.0
+opentelemetry-instrumentation-celery==0.67b2
+locust==2.48.0
+ruff==0.17.8
+pyyaml==6.0.5
+pre-commit==4.7.0

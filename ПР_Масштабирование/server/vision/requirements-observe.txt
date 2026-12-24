@@ -1,0 +1,9 @@
+# Библиотеки наблюдения (Т4.Б1.4)
+prometheus-client==0.27.0
+# трассировка (Т4.Б1.5)
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-instrumentation-fastapi==0.67b2
+opentelemetry-instrumentation-httpx==0.67b2
+opentelemetry-instrumentation-psycopg==0.67b2
+opentelemetry-instrumentation-celery==0.67b2

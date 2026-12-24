@@ -1,0 +1,9 @@
+# Grafana загружает панели из файлов и каждые 5 секунд проверяет, не изменились ли они
+apiVersion: 1
+providers:
+  - name: zhurnal
+    type: file
+    updateIntervalSeconds: 5
+    allowUiUpdates: false            # панель меняют в репозитории, а не мышью
+    options:
+      path: /var/lib/grafana/dashboards
